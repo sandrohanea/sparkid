@@ -1,10 +1,15 @@
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use sparkid::{IdGenerator, SparkId};
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE: usize = 58;
+
+const PARALLEL_THREAD_COUNTS: [usize; 3] = [4, 8, 16];
+const IDS_PER_THREAD_PER_ITER: usize = 10_000;
 
 fn current_time_ms() -> u64 {
     SystemTime::now()
@@ -50,7 +55,7 @@ fn verify() {
     // Sortability: batches across milliseconds
     let mut gen3 = IdGenerator::new();
     let batch_a: Vec<SparkId> = (0..50).map(|_| gen3.next_id()).collect();
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(Duration::from_millis(20));
     let batch_b: Vec<SparkId> = (0..50).map(|_| gen3.next_id()).collect();
     let max_a = batch_a.iter().max().unwrap();
     let min_b = batch_b.iter().min().unwrap();
@@ -97,13 +102,9 @@ fn bench_comparison(c: &mut Criterion) {
     group.bench_function("sparkid", |b| b.iter(|| sparkid_gen.next_id()));
 
     // uuid — returns Copy type Uuid, then .to_string() for fair comparison
-    group.bench_function("uuid_v4", |b| {
-        b.iter(|| uuid::Uuid::new_v4().to_string())
-    });
+    group.bench_function("uuid_v4", |b| b.iter(|| uuid::Uuid::new_v4().to_string()));
 
-    group.bench_function("uuid_v7", |b| {
-        b.iter(|| uuid::Uuid::now_v7().to_string())
-    });
+    group.bench_function("uuid_v7", |b| b.iter(|| uuid::Uuid::now_v7().to_string()));
 
     group.bench_function("nanoid", |b| b.iter(|| nanoid::nanoid!()));
 
@@ -125,5 +126,70 @@ fn bench_comparison(c: &mut Criterion) {
     println!("  ulid:    {}", ulid::Ulid::new());
 }
 
-criterion_group!(benches, bench_generator, bench_thread_local, bench_comparison);
+fn bench_parallel_shared_counter_vs_uuid_v7(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parallel_shared_counter_vs_uuid_v7");
+
+    for threads in PARALLEL_THREAD_COUNTS {
+        group.bench_with_input(
+            BenchmarkId::new("sparkid_shared_generator", threads),
+            &threads,
+            |b, &threads| {
+                b.iter_custom(|iters| {
+                    let start = Instant::now();
+
+                    for _ in 0..iters {
+                        let generator = Arc::new(Mutex::new(IdGenerator::new()));
+                        thread::scope(|scope| {
+                            for _ in 0..threads {
+                                let generator = Arc::clone(&generator);
+                                scope.spawn(move || {
+                                    for _ in 0..IDS_PER_THREAD_PER_ITER {
+                                        let mut locked = generator.lock().unwrap();
+                                        let _ = locked.next_id();
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    start.elapsed()
+                });
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("uuid_v7_parallel", threads),
+            &threads,
+            |b, &threads| {
+                b.iter_custom(|iters| {
+                    let start = Instant::now();
+
+                    for _ in 0..iters {
+                        thread::scope(|scope| {
+                            for _ in 0..threads {
+                                scope.spawn(move || {
+                                    for _ in 0..IDS_PER_THREAD_PER_ITER {
+                                        let _ = uuid::Uuid::now_v7();
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    start.elapsed()
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_generator,
+    bench_thread_local,
+    bench_comparison,
+    bench_parallel_shared_counter_vs_uuid_v7
+);
 criterion_main!(benches);
